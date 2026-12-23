@@ -1,9 +1,9 @@
-
 stages:
   prepare:
     cmd: python -m src.prepare
     deps:
       - src/prepare.py
+      - data/sample_tickets.csv
     params:
       - data
     outs:
@@ -30,6 +30,3 @@ stages:
       - train
     outs:
       - models
-    metrics:
-      - metrics/fasttext.json:
-          cache: false

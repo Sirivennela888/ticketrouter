@@ -1,4 +1,6 @@
 
+"""Stage 3: train fastText, log to MLflow, save to models/."""
+
 import json
 import random
 import time
@@ -9,431 +11,189 @@ import numpy as np
 import pandas as pd
 import torch
 import yaml
-
 from torch import nn
-from sklearn.metrics import accuracy_score, f1_score
-from sklearn.model_selection import train_test_split
 
 from src.features import Featurizer
+from src.mlflow_model import TicketRouterModel
 from src.model import FastText, collate
 from src.tracking import setup_mlflow
 
+MODEL_DIR = Path("models")
 
-def batches(xs, ys, size, shuffle=True, rng=None):
-    """Generate batches of feature IDs and target labels."""
-
-    indices = list(range(len(xs)))
-
+def batches(xs, ys, size, shuffle, rng):
+    idx = list(range(len(xs)))
     if shuffle:
-        if rng is None:
-            rng = random.Random(42)
-        rng.shuffle(indices)
+        rng.shuffle(idx)
 
-    for start in range(0, len(indices), size):
-        batch_indices = indices[start:start + size]
+    for i in range(0, len(idx), size):
+        chunk = idx[i:i + size]
+        yield (
+            [xs[j] for j in chunk],
+            torch.tensor([ys[j] for j in chunk])
+        )
 
-        batch_x = [xs[i] for i in batch_indices]
-        batch_y = [ys[i] for i in batch_indices]
-
-        yield batch_x, batch_y
-
-
-def evaluate(model, xs, ys, size=512):
-    """Evaluate model and return accuracy and macro F1."""
-
+@torch.no_grad()
+def accuracy(model, xs, ys, size=512):
     model.eval()
-    predictions = []
+    correct = 0
 
-    with torch.no_grad():
-        for start in range(0, len(xs), size):
-            batch_x = xs[start:start + size]
+    for bx, by in batches(xs, ys, size, False, None):
+        correct += (
+            model(*collate(bx)).argmax(1) == by
+        ).sum().item()
 
-            ids, offsets = collate(batch_x)
-            logits = model(ids, offsets)
-
-            predictions.extend(
-                logits.argmax(dim=1).tolist()
-            )
-
-    accuracy = accuracy_score(ys, predictions)
-
-    macro_f1 = f1_score(
-        ys,
-        predictions,
-        average="macro",
-        zero_division=0
-    )
-
-    return accuracy, macro_f1
-
+    return correct / len(xs)
 
 def main():
-
-    start_time = time.time()
-
-    # --------------------------------------------------
-    # 1. Load configuration
-    # --------------------------------------------------
-
-    with open("params.yaml") as file:
-        params = yaml.safe_load(file)
-
-    fp = params["features"]
-    tp = params["train"]
-    dp = params["data"]
+    params = yaml.safe_load(open("params.yaml"))
+    fp, tp = params["features"], params["train"]
 
     random.seed(tp["seed"])
     np.random.seed(tp["seed"])
     torch.manual_seed(tp["seed"])
+    rng = random.Random(tp["seed"])
 
-    # --------------------------------------------------
-    # 2. Load prepared datasets
-    # --------------------------------------------------
+    train = pd.read_csv("data/prepared/train.csv")
+    test = pd.read_csv("data/prepared/test.csv")
 
-    train_df = pd.read_csv("data/prepared/train.csv")
-    test_df = pd.read_csv("data/prepared/test.csv")
+    labels = sorted(train["label"].unique())
+    lab2id = {lab: i for i, lab in enumerate(labels)}
 
-    labels = sorted(train_df["label"].unique())
-
-    label_to_id = {
-        label: index
-        for index, label in enumerate(labels)
-    }
-
-    # Create a stratified training/validation split
-    train_indices, val_indices = train_test_split(
-        np.arange(len(train_df)),
-        test_size=0.20,
-        random_state=tp["seed"],
-        stratify=train_df["label"]
+    feat = Featurizer.fit(
+        train["text"],
+        fp["ngrams"],
+        fp["min_count"],
+        fp["buckets"]
     )
 
-    train_texts = train_df.iloc[train_indices]["text"].tolist()
-    val_texts = train_df.iloc[val_indices]["text"].tolist()
+    xtr = [feat.transform_one(t) for t in train["text"]]
+    xte = [feat.transform_one(t) for t in test["text"]]
 
-    y_train = np.array([
-        label_to_id[label]
-        for label in train_df.iloc[train_indices]["label"]
-    ])
-
-    y_val = np.array([
-        label_to_id[label]
-        for label in train_df.iloc[val_indices]["label"]
-    ])
-
-    y_test = np.array([
-        label_to_id[label]
-        for label in test_df["label"]
-    ])
-
-    print("Dataset source:", dp["source"])
-    print("Training records:", len(train_texts))
-    print("Validation records:", len(val_texts))
-    print("Testing records:", len(test_df))
-    print("Classes:", labels)
-
-    # Fit vocabulary only on training data
-    featurizer = Featurizer.fit(
-        train_texts,
-        ngrams=fp["ngrams"],
-        min_count=fp["min_count"],
-        buckets=fp["buckets"]
-    )
-
-    X_train = [
-        featurizer.transform_one(text)
-        for text in train_texts
-    ]
-
-    X_val = [
-        featurizer.transform_one(text)
-        for text in val_texts
-    ]
-
-    X_test = [
-        featurizer.transform_one(text)
-        for text in test_df["text"]
-    ]
-
-    print("\nVocabulary size:", len(featurizer.vocab))
-    print("Embedding rows:", featurizer.num_embeddings)
-
-    # --------------------------------------------------
-    # 4. Calculate inverse-frequency class weights
-    # --------------------------------------------------
-
-    class_counts = np.bincount(
-        y_train,
-        minlength=len(labels)
-    )
-
-    if np.any(class_counts == 0):
-        raise ValueError(
-            "At least one class has no training examples."
-        )
-
-    use_class_weights = tp.get("class_weighting", False)
-
-    class_weights = (
-        len(y_train) / (len(labels) * class_counts)
-        if use_class_weights
-        else None
-    )
-
-    class_weights_tensor = (
-        torch.tensor(class_weights, dtype=torch.float32)
-        if use_class_weights
-        else None
-    )
-
-    print("\nClass weighting:", use_class_weights)
-
-    if use_class_weights:
-        for label, count, weight in zip(
-            labels, class_counts, class_weights
-        ):
-            print(f"{label}: count={count}, weight={weight:.4f}")
-
-    # --------------------------------------------------
-    # 5. Create fastText model
-    # --------------------------------------------------
+    ytr = [lab2id[lab] for lab in train["label"]]
+    yte = [lab2id.get(lab, -1) for lab in test["label"]]
 
     model = FastText(
-        num_embeddings=featurizer.num_embeddings,
-        dim=tp["dim"],
-        num_classes=len(labels)
+        feat.num_embeddings,
+        tp["dim"],
+        len(labels)
     )
 
-    optimizer = torch.optim.SGD(
-        model.parameters(),
-        lr=tp["lr"]
+    opt = torch.optim.SGD(model.parameters(), lr=tp["lr"])
+
+    total_steps = tp["epochs"] * (
+        (len(xtr) + tp["batch_size"] - 1) // tp["batch_size"]
     )
 
-    # Configurable summed cross-entropy
-    criterion = nn.CrossEntropyLoss(
-        weight=class_weights_tensor,
-        reduction="sum"
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        lambda s: max(0.0, 1 - s / total_steps)
     )
 
-    total_steps = (
-        tp["epochs"] *
-        int(np.ceil(len(X_train) / tp["batch_size"]))
-    )
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(
-        optimizer,
-        lr_lambda=lambda step: max(
-            0.0,
-            1.0 - step / total_steps
-        )
-    )
-
-    # --------------------------------------------------
-    # 6. Initialize MLflow
-    # --------------------------------------------------
+    loss_fn = nn.CrossEntropyLoss(reduction="sum")
 
     setup_mlflow()
 
-    final_accuracy = 0.0
-    final_macro_f1 = 0.0
-    final_loss = 0.0
-
-    # --------------------------------------------------
-    # 7. Train with class weighting
-    # --------------------------------------------------
-
-    weight_label = "weighted" if use_class_weights else "unweighted"
-
     with mlflow.start_run(
-        run_name=f"ticketrouter-fasttext-{weight_label}-dim{tp['dim']}-ng{fp['ngrams']}"
-    ):
-    #with mlflow.start_run(
-    #    run_name=f"ticketrouter-fasttext-{"weighted" if use_class_weights else "unweighted"}-dim{tp["dim"]}-ng{fp["ngrams"]}"
-    #):
+        run_name=f"fasttext-h{tp['dim']}-ng{fp['ngrams']}"
+    ) as run:
 
         mlflow.log_params({
-            "data_source": dp["source"],
-            "dim": tp["dim"],
-            "ngrams": fp["ngrams"],
-            "min_count": fp["min_count"],
-            "buckets": fp["buckets"],
-            "epochs": tp["epochs"],
-            "learning_rate": tp["lr"],
-            "batch_size": tp["batch_size"],
-            "seed": tp["seed"],
-            "class_weighting": use_class_weights,
-            "loss_reduction": "sum"
+            **{f"feat_{k}": v for k, v in fp.items()},
+            **tp,
+            "data_source": params["data"]["source"],
+            "vocab_size": len(feat.vocab),
+            "num_classes": len(labels),
+            "n_train": len(xtr)
         })
 
-        if use_class_weights:
-            mlflow.log_metrics({
-                f"class_weight_{label}": float(weight)
-                for label, weight in zip(labels, class_weights)
-            })
-
-        rng = random.Random(tp["seed"])
-
-        best_val_macro_f1 = -1.0
-        best_epoch = 0
-        best_state = None
+        t0 = time.time()
 
         for epoch in range(tp["epochs"]):
-
             model.train()
-            total_loss = 0.0
+            total = 0.0
 
-            for batch_x, batch_y in batches(
-                X_train,
-                y_train,
-                tp["batch_size"],
-                shuffle=True,
-                rng=rng
+            for bx, by in batches(
+                xtr, ytr, tp["batch_size"], True, rng
             ):
+                opt.zero_grad()
 
-                ids, offsets = collate(batch_x)
-
-                targets = torch.tensor(
-                    batch_y,
-                    dtype=torch.long
-                )
-
-                optimizer.zero_grad()
-                logits = model(ids, offsets)
-                loss = criterion(logits, targets)
-
+                loss = loss_fn(model(*collate(bx)), by)
                 loss.backward()
-                optimizer.step()
-                scheduler.step()
 
-                total_loss += loss.item()
+                opt.step()
+                sched.step()
 
-            train_loss = total_loss / len(X_train)
+                total += loss.item()
 
-            val_accuracy, val_macro_f1 = evaluate(
-                model,
-                X_val,
-                y_val
-            )
+            test_acc = accuracy(model, xte, yte)
 
             mlflow.log_metrics({
-                "train_loss": train_loss,
-                "val_accuracy": val_accuracy,
-                "val_macro_f1": val_macro_f1,
-                "learning_rate": optimizer.param_groups[0]["lr"]
-            }, step=epoch + 1)
+                "train_loss": total / len(xtr),
+                "test_accuracy": test_acc
+            }, step=epoch)
 
             print(
-                f"Epoch {epoch + 1}/{tp['epochs']} | "
-                f"Loss: {train_loss:.4f} | "
-                f"Val Accuracy: {val_accuracy:.4f} | "
-                f"Val Macro F1: {val_macro_f1:.4f}"
+                f"epoch {epoch + 1}: "
+                f"loss={total / len(xtr):.4f} "
+                f"test_acc={test_acc:.4f}"
             )
 
-            if val_macro_f1 > best_val_macro_f1:
-                best_val_macro_f1 = val_macro_f1
-                best_epoch = epoch + 1
-
-                best_state = {
-                    key: value.detach().cpu().clone()
-                    for key, value in model.state_dict().items()
-                }
-
-        model.load_state_dict(best_state)
-        model.eval()
-
-        final_accuracy, final_macro_f1 = evaluate(
-            model,
-            X_test,
-            y_test
+        mlflow.log_metric(
+            "train_seconds",
+            time.time() - t0
         )
 
-        final_loss = train_loss
-
-        print("\\nBest epoch:", best_epoch)
-        print("Best validation macro F1:", round(best_val_macro_f1, 4))
-        print("Final test accuracy:", round(final_accuracy, 4))
-        print("Final test macro F1:", round(final_macro_f1, 4))
-
-        # --------------------------------------------------
-        # 8. Save model artifacts
-        # --------------------------------------------------
-
-        model_dir = Path("models")
-        model_dir.mkdir(parents=True, exist_ok=True)
+        MODEL_DIR.mkdir(exist_ok=True)
 
         torch.save(
             model.state_dict(),
-            model_dir / "model.pt"
+            MODEL_DIR / "model.pt"
         )
 
+        # Save a NumPy copy of the model weights.
         np.savez(
-            model_dir / "weights.npz",
-            embedding=model.embedding.weight.detach().cpu().numpy(),
-            fc_weight=model.fc.weight.detach().cpu().numpy(),
-            fc_bias=model.fc.bias.detach().cpu().numpy()
+            MODEL_DIR / "weights.npz",
+            embedding=model.embedding.weight.detach().numpy(),
+            fc_weight=model.fc.weight.detach().numpy(),
+            fc_bias=model.fc.bias.detach().numpy()
         )
 
-        featurizer.save(
-            model_dir / "featurizer.json"
-        )
-
-        run_id = mlflow.active_run().info.run_id
+        feat.save(MODEL_DIR / "featurizer.json")
 
         config = {
             "labels": labels,
             "dim": tp["dim"],
-            "num_embeddings": featurizer.num_embeddings,
-            "mlflow_run_id": run_id,
-            "data_source": dp["source"],
-            "class_weighting": use_class_weights,
-            "best_epoch": best_epoch,
-            "best_val_macro_f1": best_val_macro_f1,
-            "class_weights": (
-                {
-                    label: float(weight)
-                    for label, weight in zip(labels, class_weights)
-                }
-                if use_class_weights else None
-            )
+            "num_embeddings": feat.num_embeddings,
+            "mlflow_run_id": run.info.run_id,
+            "data_source": params["data"]["source"]
         }
 
-        with open(model_dir / "config.json", "w") as file:
-            json.dump(config, file, indent=2)
-
-        # --------------------------------------------------
-        # 9. Save evaluation metrics
-        # --------------------------------------------------
-
-        train_seconds = time.time() - start_time
-
-        metrics_dir = Path("metrics")
-        metrics_dir.mkdir(parents=True, exist_ok=True)
-
-        metrics = {
-            "accuracy": final_accuracy,
-            "macro_f1": final_macro_f1,
-            "train_loss": final_loss,
-            "train_seconds": train_seconds,
-            "class_weighting": use_class_weights,
-            "best_epoch": best_epoch,
-            "best_val_macro_f1": best_val_macro_f1
-        }
-
-        with open(
-            metrics_dir / "fasttext.json",
-            "w"
-        ) as file:
-            json.dump(metrics, file, indent=2)
-
-        mlflow.log_metric(
-            "train_seconds",
-            train_seconds
+        json.dump(
+            config,
+            open(MODEL_DIR / "config.json", "w"),
+            indent=2
         )
 
-        print("\nTraining completed!")
-        print("Final metrics:", metrics)
-        print("Model saved in:", model_dir)
+        info = mlflow.pyfunc.log_model(
+            name="model",
+            python_model=TicketRouterModel(),
+            artifacts={"model_dir": str(MODEL_DIR)},
+            code_paths=["src"],
+            pip_requirements=["numpy", "pandas"]
+        )
 
+        config["mlflow_model_uri"] = info.model_uri
+
+        json.dump(
+            config,
+            open(MODEL_DIR / "config.json", "w"),
+            indent=2
+        )
+
+        print(
+            f"saved to {MODEL_DIR}/ "
+            f"(run {run.info.run_id})"
+        )
 
 if __name__ == "__main__":
     main()

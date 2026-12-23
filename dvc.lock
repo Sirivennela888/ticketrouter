@@ -3,6 +3,10 @@ stages:
   prepare:
     cmd: python -m src.prepare
     deps:
+    - path: data/sample_tickets.csv
+      hash: md5
+      md5: a52ec3e31c64584730765b31baf491ca
+      size: 83207
     - path: src/prepare.py
       hash: md5
       md5: 9d37c64d3e09a1923bab43a1d8cc8139
@@ -34,7 +38,7 @@ stages:
     outs:
     - path: metrics/baseline.json
       hash: md5
-      md5: 68d26e61f4dfe93f0057a3d88a83d412
+      md5: d2094e3a74cccd2a8e862047e72be9f6
       size: 110
   train:
     cmd: python -m src.train
@@ -54,8 +58,8 @@ stages:
       size: 1221
     - path: src/train.py
       hash: md5
-      md5: 4a90ad0949324e03b636d741f49193e5
-      size: 11596
+      md5: cde0e534277fc7f2b1170391cf6dbb75
+      size: 4912
     params:
       params.yaml:
         features:
@@ -70,12 +74,8 @@ stages:
           seed: 42
           class_weighting: false
     outs:
-    - path: metrics/fasttext.json
-      hash: md5
-      md5: a8da3e709e15db1c9f8d6848ae348af7
-      size: 237
     - path: models
       hash: md5
-      md5: 750a84fc5054b2de1ce37cd86c6247b6.dir
-      size: 81858434
-      nfiles: 5
+      md5: adddbc6e36e578165c6d3f905035ff84.dir
+      size: 81968292
+      nfiles: 4
