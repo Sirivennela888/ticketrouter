@@ -139,6 +139,6 @@ jobs:
           context: .
           push: true
           tags: |
-            ghcr.io/${{ github.repository }}:latest
-            ghcr.io/${{ github.repository }}:${{ github.sha }}
+           ghcr.io/sirivennela888/ticketrouter:latest
+           ghcr.io/sirivennela888/ticketrouter:${{ github.sha }}
 
